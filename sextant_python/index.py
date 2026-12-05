@@ -278,15 +278,58 @@ class SextantIndex:
 
     @classmethod
     def open(cls, path: str, *, leaf_cache_bytes: int = 0,
-             plane_cache_bytes: int = 0) -> "SextantIndex":
+             plane_cache_bytes: int = 0, writable: bool = False) -> "SextantIndex":
         p = str(path)
         err = errbuf()
-        h = _core.f_open_index(p.encode("utf-8"), leaf_cache_bytes,
-                               plane_cache_bytes, err, len(err))
+        if writable:
+            h = _core.f_open_index_rw(p.encode("utf-8"), err, len(err))
+        else:
+            h = _core.f_open_index(p.encode("utf-8"), leaf_cache_bytes,
+                                   plane_cache_bytes, err, len(err))
         if not h:
             raise SextantError(f"open({p!r}) failed: "
                                f"{err.value.decode('utf-8', 'replace')}")
         return cls(h, p)
+
+    # -- mutation (single-writer; needs writable=True at open) ------------
+
+    def insert(self, vectors) -> None:
+        """Insert an (n, dim) float32 array-like into a WRITABLE index.
+        Row ids are assigned sequentially from the current count. Leaves
+        exceeding 2×leaf_capacity are split. Filter columns / payloads
+        are not supported on the append path (engine raises). Single-
+        writer: no concurrent mutation on the same handle; let the call
+        return before the next search."""
+        self._require_open()
+        vecs = np.ascontiguousarray(np.asarray(vectors, dtype=np.float32))
+        if vecs.ndim == 1:
+            vecs = vecs.reshape(1, -1)
+        if vecs.ndim != 2 or vecs.shape[1] != self.dim:
+            raise SextantError(f"insert vectors must be (n, {self.dim})")
+        err = errbuf()
+        _core.check(_core.f_insert_batch(self._h, vecs.ctypes.data_as(
+            ctypes.POINTER(ctypes.c_float)), vecs.shape[0],
+            err, len(err)), err, "insert")
+
+    def delete(self, row_ids) -> None:
+        """Delete row ids from a WRITABLE index. Not-found ids are
+        skipped (warned by the engine). Search summaries are stale until
+        the next vacuum()."""
+        self._require_open()
+        ids = np.ascontiguousarray(np.asarray(row_ids, dtype=np.uint64))
+        ids = ids.reshape(-1)
+        err = errbuf()
+        _core.check(_core.f_delete_batch(self._h, ids.ctypes.data_as(
+            ctypes.POINTER(ctypes.c_uint64)), ids.shape[0],
+            err, len(err)), err, "delete")
+
+    def vacuum(self) -> None:
+        """Repair stale filter summaries left by delete() on a WRITABLE
+        index. Never refits quantizer state (codes ride compaction
+        bit-exact)."""
+        self._require_open()
+        err = errbuf()
+        _core.check(_core.f_vacuum(self._h, err, len(err)), err, "vacuum")
 
     def close(self) -> None:
         if getattr(self, "_h", None):

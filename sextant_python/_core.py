@@ -200,7 +200,20 @@ f_default_search_opts = _fn("sextant_default_search_opts", S, [])
 
 f_open_index = _fn("sextant_open_index", _void_p,
                    [_c, ctypes.c_uint64, ctypes.c_uint64, _c, ctypes.c_size_t])
+f_open_index_rw = _fn("sextant_open_index_rw", _void_p,
+                      [_c, _c, ctypes.c_size_t])
 f_close_index = _fn("sextant_close_index", None, [_void_p])
+
+# Mutation (single-writer; requires sextant_open_index_rw handles).
+f_insert_batch = _fn("sextant_insert_batch", ctypes.c_int,
+                     [_void_p, _p(ctypes.c_float), ctypes.c_uint32,
+                      _c, ctypes.c_size_t])
+f_delete_batch = _fn("sextant_delete_batch", ctypes.c_int,
+                     [_void_p, _p(ctypes.c_uint64), ctypes.c_uint32,
+                      _c, ctypes.c_size_t])
+f_vacuum = _fn("sextant_vacuum", ctypes.c_int,
+               [_void_p, _c, ctypes.c_size_t])
+
 f_index_dim = _fn("sextant_index_dim", ctypes.c_uint32, [_void_p])
 f_index_uuid = _fn("sextant_index_uuid", ctypes.c_int32,
                    [_void_p, _c, ctypes.c_size_t])
