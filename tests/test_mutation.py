@@ -181,3 +181,127 @@ def test_insert_dim_mismatch(tmp_path):
         with pytest.raises(SextantError):
             idx.insert(np.zeros((4, 5), dtype=np.float32))
         assert idx.count == 200
+
+
+# ---------------------------------------------------------------------------
+# Filtered insert: filter values append through mutation, summaries are
+# recomputed exactly, deletes compact them. Inserted values are OUT OF
+# RANGE of the static tree's per-leaf summaries (gate-2 filtered hard
+# gate at unit scale).
+# ---------------------------------------------------------------------------
+
+def _filtered_corpus(tmp_path, name):
+    n = 1200
+    X, _ = clustered(n, 16, 4, SEED + 5)
+    cols = {
+        "year": ((2000 + np.arange(n, dtype=np.int32) % 50), True),
+        "cat": ([f"cat_{i % 5}" for i in range(n)], True),
+        "tags": ([{"t0", f"old_{i % 3}"} for i in range(n)], False),
+    }
+    SextantIndex.build(
+        X, filter_cols=cols, path=str(tmp_path / name),
+        opts=BuildOptions(num_threads=1, leaf_capacity=200))
+    return X, cols
+
+
+def test_insert_with_filter_cols(tmp_path):
+    X, cols = _filtered_corpus(tmp_path, "f.tree")
+    from sextant_python import Filter
+    n = X.shape[0]
+    extra, _ = clustered(150, 16, 4, SEED + 6)
+
+    with SextantIndex.open(str(tmp_path / "f.tree"), writable=True) as idx:
+        # Out-of-range values: years above/below the build min/max, brand
+        # new categories, brand new set elements, plus NULLs.
+        years = np.where(np.arange(150) % 2 == 0,
+                         2050 + np.arange(150) % 10,
+                         1900 + np.arange(150) % 10).astype(np.int32)
+        year_nulls = np.zeros(150, dtype=np.uint8)
+        year_nulls[::17] = 1
+        cats = [None if i % 19 == 3 else f"brand_new_{i % 2}"
+                for i in range(150)]
+        tags = [{"zz_new", f"uniq_{i}"} for i in range(150)]
+        fcols = {"year": years, "cat": cats, "tags": tags}
+        fnulls = {"year": year_nulls}
+        idx.insert(extra, filter_cols=fcols, filter_nulls=fnulls)
+        assert idx.count == n + 150
+
+        # Zero false negatives: each non-NULL inserted row must surface
+        # under its own exact (out-of-range) filter value.
+        for i in range(0, 150, 7):
+            if year_nulls[i] or i % 19 == 3:  # NULL year / NULL cat
+                continue
+            rid = n + i
+            hits = idx.search(extra[i], k=10,
+                              where=[Filter("year") == int(years[i])],
+                              opts=exact_opts(np.vstack([X, extra])))
+            assert rid in [h.row_id for h in hits], (rid, "year FN")
+            hits = idx.search(extra[i], k=10,
+                              where=[Filter("cat")
+                                     == (cats[i] or "brand_new_0")],
+                              opts=exact_opts(np.vstack([X, extra])))
+            assert rid in [h.row_id for h in hits], (rid, "cat FN")
+            hits = idx.search(extra[i], k=10,
+                              where=[Filter("tags").contains("zz_new")],
+                              opts=exact_opts(np.vstack([X, extra])))
+            assert rid in [h.row_id for h in hits], (rid, "set FN")
+
+        # NULL rows: visible under IS NULL, invisible under year EQ.
+        hits = idx.search(extra[0], k=200,
+                          where=[Filter("year").is_null()],
+                          opts=exact_opts(np.vstack([X, extra])))
+        got = {h.row_id for h in hits}
+        for i in range(0, 150, 17):
+            assert n + i in got
+
+        # Delete every other inserted row, vacuum; survivors stay
+        # findable, deleted rows never come back.
+        doomed = [n + i for i in range(0, 150, 2)]
+        idx.delete(doomed)
+        idx.vacuum()
+        assert idx.count == n + 150 - len(doomed)
+        for i in range(1, 150, 2):
+            if i % 19 == 3:  # NULL cat row never matches EQ
+                continue
+            hits = idx.search(extra[i], k=10,
+                              where=[Filter("cat")
+                                     == (cats[i] or "brand_new_0")],
+                              opts=exact_opts(np.vstack([X, extra])))
+            assert n + i in [h.row_id for h in hits]
+        for i in range(0, 150, 2):
+            if i % 19 == 3:
+                continue
+            hits = idx.search(extra[i], k=10,
+                              where=[Filter("cat")
+                                     == (cats[i] or "brand_new_0")],
+                              opts=exact_opts(np.vstack([X, extra])))
+            assert n + i not in [h.row_id for h in hits]
+
+
+def test_insert_with_filter_cols_reopen(tmp_path):
+    X, cols = _filtered_corpus(tmp_path, "g.tree")
+    n = X.shape[0]
+    extra, _ = clustered(60, 16, 4, SEED + 7)
+    from sextant_python import Filter
+    with SextantIndex.open(str(tmp_path / "g.tree"), writable=True) as idx:
+        idx.insert(extra, filter_cols={
+            "year": np.full(60, 2049, dtype=np.int32),  # build max
+            "cat": ["out_of_band"] * 60,
+            "tags": [{"fresh"}] * 60,
+        })
+    # Persistence: reopen read-only and probe the inserted rows.
+    with SextantIndex.open(str(tmp_path / "g.tree")) as idx:
+        assert idx.count == n + 60
+        hits = idx.search(extra[3], k=10, where=[Filter("cat") == "out_of_band"],
+                          opts=exact_opts(np.vstack([X, extra])))
+        assert n + 3 in [h.row_id for h in hits]
+
+
+def test_insert_filter_cols_required(tmp_path):
+    X, _ = _filtered_corpus(tmp_path, "h.tree")
+    extra, _ = clustered(4, 16, 4, SEED + 8)
+    with SextantIndex.open(str(tmp_path / "h.tree"), writable=True) as idx:
+        with pytest.raises(SextantError):
+            idx.insert(extra)  # tree has filter columns; loud error
+        with pytest.raises(SextantError):
+            idx.insert(extra, filter_cols={"year": np.ones(4, np.int32)})

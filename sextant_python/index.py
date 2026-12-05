@@ -52,6 +52,7 @@ class _ColSpec:
 
     def __init__(self, name: str, data):
         self.name = name
+        self.nulls = None  # per-row NULL flags (uint8) when any row is None
         if data is None:
             # Declared but no data: engine fills each chunk with the type
             # default when the per-column filter_values entry is NULL.
@@ -71,11 +72,21 @@ class _ColSpec:
         if isinstance(data, (list, tuple)) and data and \
                 isinstance(data[0], (list, tuple, set, frozenset)):
             self.type = COL_SET
+            if any(row is None for row in data):
+                self.nulls = np.fromiter(
+                    (row is None for row in data), dtype=np.uint8,
+                    count=len(data))
+                data = [row if row is not None else [] for row in data]
             self.data = [[s.encode("utf-8") if isinstance(s, str) else bytes(s)
                           for s in row] for row in data]
             return
         if isinstance(data, (list, tuple)):
             self.type = COL_STRING
+            if any(v is None for v in data):
+                self.nulls = np.fromiter(
+                    (v is None for v in data), dtype=np.uint8,
+                    count=len(data))
+                data = [v if v is not None else "" for v in data]
             self.data = [s.encode("utf-8") if isinstance(s, str) else bytes(s)
                          for s in data]
             return
@@ -156,13 +167,16 @@ def _build_tree(out_path: str, vectors: np.ndarray,
     bopts = _core.default_build_opts()
     if opts is not None:
         bopts = opts._apply(bopts)
-    specs = [_ColSpec(k, v) for k, v in (filter_cols or {}).items()]
+    specs = [_ColSpec(k, v[0] if isinstance(v, tuple) else v)
+             for k, v in (filter_cols or {}).items()]
+    nullable = {k: (v[1] if isinstance(v, tuple) else False)
+                for k, v in (filter_cols or {}).items()}
     defs = (SextantFilterColDef * max(len(specs), 1))()
     keep_defs: list = [defs]
     for i, sp in enumerate(specs):
         defs[i].name = sp.name.encode("utf-8")
         defs[i].type = sp.type
-        defs[i].nullable = 0
+        defs[i].nullable = 1 if nullable.get(sp.name) else 0
         keep_defs.append(defs[i].name)
     err = errbuf()
     builder = _core.f_build_begin(
@@ -264,7 +278,8 @@ class SextantIndex:
         n = vecs.shape[0]
         if filter_cols:
             for name, col in filter_cols.items():
-                ln = len(col) if hasattr(col, "__len__") else None
+                data = col[0] if isinstance(col, tuple) else col
+                ln = len(data) if hasattr(data, "__len__") else None
                 if ln is not None and ln != n:
                     raise SextantError(
                         f"filter column {name!r} has {ln} rows, "
@@ -292,22 +307,75 @@ class SextantIndex:
 
     # -- mutation (single-writer; needs writable=True at open) ------------
 
-    def insert(self, vectors) -> None:
+    def insert(self, vectors, *, filter_cols=None,
+               filter_nulls=None) -> None:
         """Insert an (n, dim) float32 array-like into a WRITABLE index.
         Row ids are assigned sequentially from the current count. Leaves
-        exceeding 2×leaf_capacity are split. Filter columns / payloads
-        are not supported on the append path (engine raises). Single-
-        writer: no concurrent mutation on the same handle; let the call
-        return before the next search."""
+        exceeding 2×leaf_capacity are split. Single-writer: no concurrent
+        mutation on the same handle; let the call return before the next
+        search.
+
+        ``filter_cols``: dict of filter-column values, same shapes as
+        :meth:`build`'s ``filter_cols`` (numpy arrays for int32/int64/
+        float32/uint8 columns, list[str] for String, list of lists/sets
+        of str for Set). Each column holds exactly ``n`` rows. A None
+        entry in a String/Set list marks that row NULL. Required (non-
+        empty) when the index has filter columns; must be omitted
+        otherwise. Filter values may lie OUTSIDE the build-time value
+        ranges — per-leaf summaries are recomputed exactly at insert.
+
+        ``filter_nulls``: optional dict name -> uint8 array (1 = NULL)
+        for numpy-backed (fixed-width) columns; String/Set columns take
+        NULLs via None entries. Ignored for non-nullable columns."""
         self._require_open()
         vecs = np.ascontiguousarray(np.asarray(vectors, dtype=np.float32))
         if vecs.ndim == 1:
             vecs = vecs.reshape(1, -1)
         if vecs.ndim != 2 or vecs.shape[1] != self.dim:
             raise SextantError(f"insert vectors must be (n, {self.dim})")
+        n = vecs.shape[0]
         err = errbuf()
+        if filter_cols:
+            specs = [_ColSpec(k, v) for k, v in filter_cols.items()]
+            if len(specs) != len(self.columns):
+                raise SextantError(
+                    f"insert filter_cols must name all {len(self.columns)} "
+                    f"filter columns ({', '.join(sorted(self.columns))}), "
+                    f"got {len(specs)}")
+            fv = (ctypes.c_void_p * len(specs))()
+            keep: list = [fv]
+            null_masks: list = []
+            fn = (ctypes.c_void_p * len(specs))()
+            keep.append(fn)
+            for i, sp in enumerate(specs):
+                mask = sp.nulls
+                override = (filter_nulls or {}).get(sp.name)
+                if override is not None:
+                    mask = np.ascontiguousarray(
+                        np.asarray(override, dtype=np.uint8).reshape(-1))
+                if mask is not None and len(mask) != n:
+                    raise SextantError(
+                        f"filter column {sp.name!r}: null mask must hold "
+                        f"exactly n rows")
+                ptr, k = sp.chunk(0, n)
+                fv[i] = ptr
+                keep.extend(k)
+                if mask is not None and mask.any():
+                    buf = np.ascontiguousarray(mask, dtype=np.uint8)
+                    keep.append(buf)
+                    null_masks.append(buf)
+                    fn[i] = ctypes.cast(buf.ctypes.data_as(
+                        ctypes.c_void_p), ctypes.c_void_p)
+            try:
+                _core.check(_core.f_insert_batch_filtered(
+                    self._h, vecs.ctypes.data_as(
+                        ctypes.POINTER(ctypes.c_float)), n,
+                    fv, fn, err, len(err)), err, "insert")
+            finally:
+                del keep
+            return
         _core.check(_core.f_insert_batch(self._h, vecs.ctypes.data_as(
-            ctypes.POINTER(ctypes.c_float)), vecs.shape[0],
+            ctypes.POINTER(ctypes.c_float)), n,
             err, len(err)), err, "insert")
 
     def delete(self, row_ids) -> None:

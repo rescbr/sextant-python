@@ -208,6 +208,12 @@ f_close_index = _fn("sextant_close_index", None, [_void_p])
 f_insert_batch = _fn("sextant_insert_batch", ctypes.c_int,
                      [_void_p, _p(ctypes.c_float), ctypes.c_uint32,
                       _c, ctypes.c_size_t])
+f_insert_batch_filtered = _fn("sextant_insert_batch_filtered",
+                              ctypes.c_int,
+                              [_void_p, _p(ctypes.c_float), ctypes.c_uint32,
+                               ctypes.POINTER(ctypes.c_void_p),
+                               ctypes.POINTER(ctypes.c_void_p),
+                               _c, ctypes.c_size_t])
 f_delete_batch = _fn("sextant_delete_batch", ctypes.c_int,
                      [_void_p, _p(ctypes.c_uint64), ctypes.c_uint32,
                       _c, ctypes.c_size_t])
