@@ -278,28 +278,26 @@ def test_threads_round_trip(idx):
     idx.threads = orig
 
 
-# -- stale locations after a new search -----------------------------------------
+# -- fetch by row_id, independent of search state ------------------------------
+#
+# The engine fetch ABI is row-addressed (sextant_fetch_payload_row /
+# sextant_fetch_vector_row): any indexed row is fetchable at any time,
+# before/after any search — there is no per-search location state to go
+# stale. The old (broken) leaf-pointer locations were removed with it.
 
-def test_fetch_after_new_search_stale_row(tmp_path):
+def test_fetch_after_new_search_no_staleness(tmp_path):
     rng = np.random.default_rng(11)
     X = rng.standard_normal((300, 16)).astype(np.float32)
+    pay = [f"p{i}".encode() for i in range(300)]
     with SextantIndex.build(X, path=str(tmp_path / "s.tree"),
-                            payload=[f"p{i}".encode() for i in range(300)],
-                            opts=OPTS1) as idx:
+                            payload=pay, opts=OPTS1) as idx:
         idx.search(X[0], k=300, opts=SearchOptions(exhaustive=1, rerank=1,
                                                    adaptive_w_gap=0))
-        all_ids = set(range(300))
-        idx.search(X[1], k=5)  # replaces the location map (5 entries)
+        idx.search(X[1], k=5)  # unrelated small search must not matter
         for rid in (0, 150, 299):
-            if rid in {h.row_id for h in idx.search(X[1], k=5)}:
-                continue  # fresh location: valid data
-            with pytest.raises(SextantError):  # stale: clean error, no crash
-                idx.fetch_payload(rid)
-            with pytest.raises(SextantError):
-                idx.fetch_vector(rid)
-        # sanity: something still fetchable
-        fresh = idx.search(X[1], k=5)
-        assert idx.fetch_payload(fresh[0].row_id).startswith(b"p")
+            assert idx.fetch_payload(rid) == pay[rid]
+            v = idx.fetch_vector(rid)
+            assert np.abs(v - X[rid]).max() < 1.0
 
 
 # -- rebuild failure keeps old searchable (payload variant) ----------------------

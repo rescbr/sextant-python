@@ -240,7 +240,6 @@ class SextantIndex:
     def __init__(self, handle, path: str):
         self._h = handle
         self._path = path
-        self._locations: Dict[int, tuple] = {}
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -335,7 +334,6 @@ class SextantIndex:
         if getattr(self, "_h", None):
             _core.f_close_index(self._h)
             self._h = None
-            self._locations = {}
 
     def __enter__(self) -> "SextantIndex":
         return self
@@ -368,8 +366,8 @@ class SextantIndex:
 
         Results carry unique row_ids, ordered by the engine contract
         (distance ascending, row_id descending on exact ties), at most k.
-        Single-query searches use sextant_search2 so row locations are
-        available to fetch_vector/fetch_payload afterwards."""
+        fetch_vector/fetch_payload address rows directly by row_id — no
+        search-side location state is kept."""
         self._require_open()
         q = np.ascontiguousarray(np.asarray(query, dtype=np.float32))
         if q.ndim == 1:
@@ -387,18 +385,14 @@ class SextantIndex:
         preds, npred, keep = to_predicates(where or [])
         rids = (ctypes.c_uint64 * k)()
         dists = (ctypes.c_float * k)()
-        leafs = (ctypes.c_void_p * k)()
-        slots = (ctypes.c_uint32 * k)()
         try:
             err = errbuf()
-            n = check(_core.f_search2(
+            n = check(_core.f_search_filtered(
                 self._h, q.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                ctypes.byref(s), preds, npred, rids, dists, leafs, slots,
+                ctypes.byref(s), preds, npred, rids, dists,
                 k, err, len(err)), err, "search")
         finally:
             del keep
-        self._locations = {int(rids[i]): (leafs[i], int(slots[i]))
-                           for i in range(n)}
         return [Hit(int(rids[i]), float(dists[i])) for i in range(n)]
 
     def _search_batch(self, q: np.ndarray, k, opts, where):
@@ -421,41 +415,35 @@ class SextantIndex:
 
     # -- fetch ------------------------------------------------------------------
 
-    def _loc(self, row_id: int) -> tuple:
-        try:
-            return self._locations[row_id]
-        except KeyError:
-            raise SextantError(
-                f"no location for row {row_id}: locations are only recorded "
-                "by the most recent single-query search; run "
-                "idx.search(one_query, ...) first") from None
-
     def fetch_payload(self, row_id: int) -> bytes:
-        """Exact payload blob for a row returned by the most recent
-        single-query search. Two-call pattern: capacity-0 call returns the
-        full size, then the buffer call copies it."""
+        """Exact payload blob for an exact row_id (any indexed row, not
+        just results of the last search). Two-call pattern: capacity-0
+        call returns the full size, then the buffer call copies it.
+        Empty bytes when the index has no payloads."""
         self._require_open()
-        leaf, slot = self._loc(row_id)
-        size = _core.f_fetch_payload(self._h, leaf, slot, None, 0)
+        size = _core.f_fetch_payload_row(self._h, int(row_id), None, 0,
+                                         None, 0)
+        if size < 0:
+            raise SextantError(f"fetch_payload(row {row_id}) failed")
         if size == 0:
             return b""
         buf = ctypes.create_string_buffer(size)
-        got = _core.f_fetch_payload(self._h, leaf, slot, buf, size)
+        got = _core.f_fetch_payload_row(self._h, int(row_id), buf, size,
+                                        None, 0)
         if got < 0:
             raise SextantError(f"fetch_payload(row {row_id}) failed")
         return buf.raw[:got]
 
     def fetch_vector(self, row_id: int) -> np.ndarray:
-        """Decoded stored vector (dim float32). Stored codes are lossy
-        (~1e-2 relative error vs the original)."""
+        """Decoded stored vector (dim float32) for an exact row_id. Stored
+        codes are lossy (~1e-2 relative error vs the original)."""
         self._require_open()
-        leaf, slot = self._loc(row_id)
         out = np.empty(self.dim, dtype=np.float32)
         err = errbuf()
-        check(_core.f_fetch_vector(
-            self._h, leaf, slot,
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))),
-            err, f"fetch_vector(row {row_id})")
+        check(_core.f_fetch_vector_row(
+            self._h, int(row_id),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            err, len(err)), err, f"fetch_vector(row {row_id})")
         return out
 
     # -- rebuild ------------------------------------------------------------------
@@ -479,7 +467,6 @@ class SextantIndex:
         old = self._h
         self._h = new_idx._h
         self._path = new_path
-        self._locations = {}
         new_idx._h = None  # this wrapper must not close the adopted handle
         _core.f_close_index(old)
 

@@ -248,12 +248,12 @@ f_search_batch = _fn("sextant_search_batch", ctypes.c_int,
                       ctypes.c_uint32, _p(ctypes.c_uint32),
                       _c, ctypes.c_size_t])
 
-f_fetch_payload = _fn("sextant_fetch_payload", ctypes.c_uint32,
-                      [_void_p, _void_p, ctypes.c_uint32, _void_p,
-                       ctypes.c_uint32])
-f_fetch_vector = _fn("sextant_fetch_vector", ctypes.c_int,
-                     [_void_p, _void_p, ctypes.c_uint32,
-                      _p(ctypes.c_float)])
+f_fetch_payload_row = _fn("sextant_fetch_payload_row", ctypes.c_int64,
+                          [_void_p, ctypes.c_uint64, _void_p,
+                           ctypes.c_uint32, _c, ctypes.c_size_t])
+f_fetch_vector_row = _fn("sextant_fetch_vector_row", ctypes.c_int,
+                         [_void_p, ctypes.c_uint64, _p(ctypes.c_float),
+                          _c, ctypes.c_size_t])
 
 f_scan_pool_set_threads = _fn("sextant_scan_pool_set_threads",
                               ctypes.c_uint32, [ctypes.c_uint32])

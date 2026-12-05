@@ -44,12 +44,14 @@ def test_fetch_vector_lossy(pidx):
         assert np.corrcoef(v, X[rid])[0, 1] > 0.9
 
 
-def test_fetch_before_search_raises(pidx):
+def test_fetch_before_search_works(pidx):
+    """Fetch is addressed by row_id — it works on a freshly-opened index
+    with no search performed (no search-side location state exists)."""
     idx, X = pidx
-    from sextant_python import SextantError
-    fresh = SextantIndex.open(idx.path)  # no locations recorded yet
+    fresh = SextantIndex.open(idx.path)
     try:
-        with pytest.raises(SextantError):
-            fresh.fetch_payload(0)
+        assert fresh.fetch_payload(0) == _payload(300)[0]
+        v = fresh.fetch_vector(0)
+        assert np.abs(v - X[0]).max() < 0.6
     finally:
         fresh.close()
