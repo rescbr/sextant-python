@@ -305,3 +305,50 @@ def test_insert_filter_cols_required(tmp_path):
             idx.insert(extra)  # tree has filter columns; loud error
         with pytest.raises(SextantError):
             idx.insert(extra, filter_cols={"year": np.ones(4, np.int32)})
+
+
+def test_insert_set_none_element_raises_sextant_error(tmp_path):
+    from sextant_python import Filter
+    n = 300
+    X, _ = clustered(n, 16, 4, SEED + 20)
+    cols = {
+        "cat": ([f"c{i % 3}" for i in range(n)], True),
+        "tags": ([[f"t{i % 3}"] for i in range(n)], True),
+    }
+    path = str(tmp_path / "set_none.tree")
+    SextantIndex.build(
+        X, filter_cols=cols, path=path,
+        opts=BuildOptions(num_threads=1, leaf_capacity=128))
+    extra, _ = clustered(3, 16, 4, SEED + 21)
+
+    with SextantIndex.open(path, writable=True) as idx:
+        # None inside a Set row must raise SextantError naming column & row.
+        with pytest.raises(SextantError) as exc_info:
+            idx.insert(extra, filter_cols={
+                "cat": ["a", "b", "c"],
+                "tags": [["ok"], ["bad", None], ["ok2"]],
+            })
+        msg = str(exc_info.value)
+        assert "tags" in msg and "1" in msg
+        assert idx.count == n
+
+        # Whole-None row in Set (including row 0!) and None in String still
+        # mark NULL rows cleanly.
+        idx.insert(extra, filter_cols={
+            "cat": ["fresh", None, "fresh2"],
+            "tags": [None, ["alpha"], None],
+        })
+        assert idx.count == n + 3
+        full = np.vstack([X, extra])
+        null_tag_hits = idx.search(extra[0], k=20,
+                                   where=[Filter("tags").is_null()],
+                                   opts=exact_opts(full))
+        assert {h.row_id for h in null_tag_hits} == {n, n + 2}
+        alpha_hits = idx.search(extra[1], k=10,
+                                where=[Filter("tags").contains("alpha")],
+                                opts=exact_opts(full))
+        assert n + 1 in [h.row_id for h in alpha_hits]
+        null_cat_hits = idx.search(extra[1], k=20,
+                                   where=[Filter("cat").is_null()],
+                                   opts=exact_opts(full))
+        assert {h.row_id for h in null_cat_hits} == {n + 1}

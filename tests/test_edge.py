@@ -166,15 +166,62 @@ def test_filter_cols_int64_float32_none(tmp_path):
                                              exact_rerank_base=X))
         assert [h.row_id for h in hits] == brute_force_topk(
             X, X[3], 10, f64 <= f64[3])
-        # declared-but-None column: engine default fill (empty string) —
-        # EQ "" matches every row; results can differ from the unfiltered
-        # path at default probe depth (different scan strategy), so only
-        # require a full k under exhaustive probing.
-        hits = idx.search(X[3], k=10, where=[Filter("nocol") == ""],
-                          opts=SearchOptions(exhaustive=1, rerank=1,
-                                             adaptive_w_gap=0))
+        # declared-but-None column: nullable String whose rows are all NULL —
+        # IS NULL matches every row; EQ "" and IS NOT NULL match nothing.
+        sopts = SearchOptions(exhaustive=1, rerank=1, adaptive_w_gap=0)
+        hits = idx.search(X[3], k=10, where=[Filter("nocol").is_null()],
+                          opts=sopts)
         assert len(hits) == 10
         assert {h.row_id for h in hits} <= set(range(n))
+        assert idx.search(X[3], k=10, where=[Filter("nocol") == ""],
+                          opts=sopts) == []
+        assert idx.search(X[3], k=10, where=[Filter("nocol").is_not_null()],
+                          opts=sopts) == []
+
+
+def test_build_none_filter_col_validity_and_nullable_false(monkeypatch, tmp_path):
+    rng = np.random.default_rng(60)
+    n = 120
+    X = rng.standard_normal((n, 8)).astype(np.float32)
+    sopts = SearchOptions(exhaustive=1, rerank=1, adaptive_w_gap=0,
+                          exact_rerank_base=X)
+
+    # (None, False) is contradictory and must raise SextantError.
+    with pytest.raises(SextantError, match="nullable=False"):
+        SextantIndex.build(X, path=str(tmp_path / "bad.tree"),
+                           filter_cols={"nocol": (None, False)}, opts=OPTS1)
+
+    # Per-row None with explicit nullable=False must also raise SextantError.
+    with pytest.raises(SextantError, match="nullable=False"):
+        SextantIndex.build(
+            X, path=str(tmp_path / "bad2.tree"),
+            filter_cols={"s": ([None if i % 5 == 0 else "v" for i in range(n)],
+                               False)},
+            opts=OPTS1)
+
+    # (None, True) + per-row None in String across multiple chunks.
+    monkeypatch.setattr(_index, "_CHUNK", 50)
+    s_col = [None if i % 10 == 0 else f"v{i % 3}" for i in range(n)]
+    with SextantIndex.build(
+            X, path=str(tmp_path / "ok.tree"),
+            filter_cols={"all_null": (None, True), "partial": s_col},
+            opts=OPTS1) as idx:
+        assert idx.columns == {"all_null": "string", "partial": "string"}
+        hits = idx.search(X[0], k=10, where=[Filter("all_null").is_null()],
+                          opts=sopts)
+        assert [h.row_id for h in hits] == brute_force_topk(X, X[0], 10)
+        assert idx.search(X[0], k=10, where=[Filter("all_null") == ""],
+                          opts=sopts) == []
+
+        null_mask = np.array([v is None for v in s_col])
+        hits = idx.search(X[0], k=10, where=[Filter("partial").is_null()],
+                          opts=sopts)
+        assert [h.row_id for h in hits] == brute_force_topk(
+            X, X[0], 10, null_mask)
+        hits = idx.search(X[0], k=10, where=[Filter("partial").is_not_null()],
+                          opts=sopts)
+        assert [h.row_id for h in hits] == brute_force_topk(
+            X, X[0], 10, ~null_mask)
 
 
 # -- IN / NOT_IN large lists, weird bytes, prefix("") ------------------------

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import weakref
 import tempfile
 from dataclasses import dataclass
@@ -55,9 +56,8 @@ class _ColSpec:
         self.name = name
         self.nulls = None  # per-row NULL flags (uint8) when any row is None
         if data is None:
-            # Declared but no data: engine fills each chunk with the type
-            # default when the per-column filter_values entry is NULL.
-            # Declared String (default = empty string).
+            # All-NULL column (declared String, nullable=1; build pushes
+            # all-1 validity flags via sextant_build_push_validity).
             self.type = COL_STRING
             self.data = None
             return
@@ -70,18 +70,43 @@ class _ColSpec:
             raise SextantError(
                 f"filter column {name!r}: unsupported numpy dtype "
                 f"{data.dtype} (use int32/int64/float32/uint8)")
-        if isinstance(data, (list, tuple)) and data and \
-                isinstance(data[0], (list, tuple, set, frozenset)):
-            self.type = COL_SET
-            if any(row is None for row in data):
-                self.nulls = np.fromiter(
-                    (row is None for row in data), dtype=np.uint8,
-                    count=len(data))
-                data = [row if row is not None else [] for row in data]
-            self.data = [[s.encode("utf-8") if isinstance(s, str) else bytes(s)
-                          for s in row] for row in data]
-            return
         if isinstance(data, (list, tuple)):
+            first = next((x for x in data if x is not None), None)
+            if isinstance(first, (list, tuple, set, frozenset)):
+                self.type = COL_SET
+                if any(row is None for row in data):
+                    self.nulls = np.fromiter(
+                        (row is None for row in data), dtype=np.uint8,
+                        count=len(data))
+                encoded_rows: List[List[bytes]] = []
+                for row_idx, row in enumerate(data):
+                    if row is None:
+                        encoded_rows.append([])
+                        continue
+                    if not isinstance(row, (list, tuple, set, frozenset)):
+                        raise SextantError(
+                            f"filter column {name!r} row {row_idx}: expected "
+                            f"a list/set of str or bytes (or None for NULL), "
+                            f"got {type(row).__name__}")
+                    enc_row: List[bytes] = []
+                    for s in row:
+                        if s is None:
+                            raise SextantError(
+                                f"filter column {name!r} row {row_idx}: Set "
+                                f"element cannot be None (use None for the "
+                                f"whole row to mark NULL)")
+                        if isinstance(s, str):
+                            enc_row.append(s.encode("utf-8"))
+                        elif isinstance(s, (bytes, bytearray, memoryview)):
+                            enc_row.append(bytes(s))
+                        else:
+                            raise SextantError(
+                                f"filter column {name!r} row {row_idx}: Set "
+                                f"element must be str or bytes, got "
+                                f"{type(s).__name__}")
+                    encoded_rows.append(enc_row)
+                self.data = encoded_rows
+                return
             self.type = COL_STRING
             if any(v is None for v in data):
                 self.nulls = np.fromiter(
@@ -98,7 +123,7 @@ class _ColSpec:
 
     def chunk(self, lo: int, hi: int):
         """ctypes value pointer for rows [lo, hi), plus keepalive list.
-        None means "no data for this chunk" (engine default fill)."""
+        None means no data for this chunk (all-NULL column)."""
         if self.data is None:
             return None, []
         keep: list = []
@@ -160,18 +185,58 @@ class _ColSpec:
                            ctypes.c_void_p), keep
 
 
+def _unpack_col(col):
+    """Unpack a build filter_cols entry into (data, explicit_nullable).
+    Accepts either raw column data or a (data, nullable) 2-tuple."""
+    if (isinstance(col, tuple) and len(col) == 2
+            and isinstance(col[1], (bool, int))):
+        return col[0], bool(col[1])
+    return col, None
+
+
+def _validate_build_inputs(n: int, filter_cols, payload) -> None:
+    """Validate filter_cols and payload row counts against n."""
+    if filter_cols:
+        for name, col in filter_cols.items():
+            data, _ = _unpack_col(col)
+            ln = len(data) if hasattr(data, "__len__") else None
+            if ln is not None and ln != n:
+                raise SextantError(
+                    f"filter column {name!r} has {ln} rows, "
+                    f"expected {n}")
+    if payload is not None and len(payload) != n:
+        raise SextantError(f"payload has {len(payload)} rows, "
+                           f"expected {n}")
+
+
 def _build_tree(out_path: str, vectors: np.ndarray,
                 filter_cols: Optional[Dict[str, object]],
                 payload: Optional[Sequence], opts: Optional[BuildOptions],
                 total_rows: int) -> None:
-    """Stream `vectors` through sextant_build_begin/push/finish."""
+    """Stream `vectors` through sextant_build_begin/push_validity/finish."""
     bopts = _core.default_build_opts()
     if opts is not None:
         bopts = opts._apply(bopts)
-    specs = [_ColSpec(k, v[0] if isinstance(v, tuple) else v)
-             for k, v in (filter_cols or {}).items()]
-    nullable = {k: (v[1] if isinstance(v, tuple) else False)
-                for k, v in (filter_cols or {}).items()}
+    specs: List[_ColSpec] = []
+    nullable: Dict[str, bool] = {}
+    for k, v in (filter_cols or {}).items():
+        data, explicit_nullable = _unpack_col(v)
+        sp = _ColSpec(k, data)
+        if sp.data is None:
+            if explicit_nullable is False:
+                raise SextantError(
+                    f"filter column {k!r}: None data means all-NULL and "
+                    f"cannot be combined with nullable=False")
+            nullable[k] = True
+        elif sp.nulls is not None:
+            if explicit_nullable is False:
+                raise SextantError(
+                    f"filter column {k!r}: contains None rows and cannot "
+                    f"be combined with nullable=False")
+            nullable[k] = True
+        else:
+            nullable[k] = bool(explicit_nullable)
+        specs.append(sp)
     defs = (SextantFilterColDef * max(len(specs), 1))()
     keep_defs: list = [defs]
     for i, sp in enumerate(specs):
@@ -190,16 +255,36 @@ def _build_tree(out_path: str, vectors: np.ndarray,
         has_payload = payload is not None
         for lo in range(0, total_rows, _CHUNK):
             hi = min(lo + _CHUNK, total_rows)
+            n_chunk = hi - lo
             chunk = np.ascontiguousarray(vectors[lo:hi])
             keep: list = [chunk]
             fv = None
+            fn = None
+            has_chunk_nulls = False
             if specs:
                 fv = (ctypes.c_void_p * len(specs))()
-                keep.append(fv)
+                fn_arr = (ctypes.POINTER(ctypes.c_uint8) * len(specs))()
+                keep.extend((fv, fn_arr))
                 for i, sp in enumerate(specs):
                     ptr, k = sp.chunk(lo, hi)
                     fv[i] = ptr
                     keep.extend(k)
+                    if sp.data is None:
+                        nbuf = np.ones(n_chunk, dtype=np.uint8)
+                        keep.append(nbuf)
+                        fn_arr[i] = nbuf.ctypes.data_as(
+                            ctypes.POINTER(ctypes.c_uint8))
+                        has_chunk_nulls = True
+                    elif sp.nulls is not None:
+                        nbuf = np.ascontiguousarray(
+                            sp.nulls[lo:hi], dtype=np.uint8)
+                        if nbuf.any():
+                            keep.append(nbuf)
+                            fn_arr[i] = nbuf.ctypes.data_as(
+                                ctypes.POINTER(ctypes.c_uint8))
+                            has_chunk_nulls = True
+                if has_chunk_nulls:
+                    fn = fn_arr
             po = pd = None
             if has_payload:
                 blobs = [bytes(payload[j]) for j in range(lo, hi)]
@@ -218,11 +303,11 @@ def _build_tree(out_path: str, vectors: np.ndarray,
                 pd = ctypes.cast(dbuf, ctypes.POINTER(ctypes.c_uint8))
             vptr = chunk.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
             try:
-                ret = _core.f_build_push(
-                    builder, vptr, hi - lo,
+                ret = _core.f_build_push_validity(
+                    builder, vptr, n_chunk,
                     fv if fv is not None else None,
-                    po, pd, err, len(err))
-                check(ret, err, f"sextant_build_push(rows {lo}..{hi})")
+                    fn, po, pd, err, len(err))
+                check(ret, err, f"sextant_build_push_validity(rows {lo}..{hi})")
             finally:
                 del keep
         ret = _core.f_build_finish(builder, out_path.encode("utf-8"),
@@ -255,9 +340,17 @@ class SextantIndex:
     push-builder, bounded RAM; ~30 s for 2.9M x 768 on the reference box).
     """
 
-    def __init__(self, handle, path: str):
+    def __init__(self, handle, path: str, *, writable: bool = False,
+                 leaf_cache_bytes: int = 0, plane_cache_bytes: int = 0,
+                 has_payload: Optional[bool] = None):
         self._h = handle
         self._path = path
+        self._writable = bool(writable)
+        self._leaf_cache_bytes = leaf_cache_bytes
+        self._plane_cache_bytes = plane_cache_bytes
+        # True/False when known from build()/rebuild(); None when opened from
+        # disk (the C ABI does not expose has_payload directly).
+        self._has_payload: Optional[bool] = has_payload
         # Live schedulers (weakrefs): the index must outlive them, so
         # close()/rebuild() stop them before dropping the engine handle.
         self._schedulers: List["weakref.ref"] = []
@@ -270,9 +363,14 @@ class SextantIndex:
         """Build an index from an (n, dim) float32 array-like, streaming in
         chunks through the engine's push-builder. Returns an OPEN index.
 
-        filter_cols: dict name -> column data. numpy int32/int64/float32/
-        uint8(bool) arrays map to numeric/bool columns; a list/tuple of str
-        is a String column; a list of list/tuple/set of str is a Set column.
+        filter_cols: dict name -> column data (or ``(data, nullable)`` tuple).
+        numpy int32/int64/float32/uint8(bool) arrays map to numeric/bool
+        columns; a list/tuple of str is a String column; a list of
+        list/tuple/set of str is a Set column; ``None`` declares a nullable
+        String column whose rows are all NULL. A ``None`` row in a String/Set
+        list also marks that row NULL and declares the column nullable.
+        Passing ``nullable=False`` together with ``None`` data or ``None``
+        rows raises :class:`SextantError`.
         payload: sequence of bytes-like, one per row.
         """
         vecs = np.ascontiguousarray(np.asarray(vectors, dtype=np.float32))
@@ -283,19 +381,11 @@ class SextantIndex:
             path = str(Path(tempfile.mkdtemp(prefix="sextant-")) /
                        "index.tree")
         n = vecs.shape[0]
-        if filter_cols:
-            for name, col in filter_cols.items():
-                data = col[0] if isinstance(col, tuple) else col
-                ln = len(data) if hasattr(data, "__len__") else None
-                if ln is not None and ln != n:
-                    raise SextantError(
-                        f"filter column {name!r} has {ln} rows, "
-                        f"expected {n}")
-        if payload is not None and len(payload) != n:
-            raise SextantError(f"payload has {len(payload)} rows, "
-                               f"expected {n}")
+        _validate_build_inputs(n, filter_cols, payload)
         _build_tree(path, vecs, filter_cols, payload, opts, n)
-        return cls.open(path)
+        idx = cls.open(path)
+        idx._has_payload = payload is not None
+        return idx
 
     @classmethod
     def open(cls, path: str, *, leaf_cache_bytes: int = 0,
@@ -310,7 +400,9 @@ class SextantIndex:
         if not h:
             raise SextantError(f"open({p!r}) failed: "
                                f"{err.value.decode('utf-8', 'replace')}")
-        return cls(h, p)
+        return cls(h, p, writable=writable,
+                   leaf_cache_bytes=leaf_cache_bytes,
+                   plane_cache_bytes=plane_cache_bytes)
 
     # -- mutation (single-writer; needs writable=True at open) ------------
 
@@ -492,22 +584,41 @@ class SextantIndex:
     # -- fetch ------------------------------------------------------------------
 
     def fetch_payload(self, row_id: int) -> bytes:
-        """Exact payload blob for an exact row_id (any indexed row, not
-        just results of the last search). Two-call pattern: capacity-0
-        call returns the full size, then the buffer call copies it.
-        Empty bytes when the index has no payloads."""
+        """Exact payload blob for an exact row_id (any live row, not just
+        results of the last search). Two-call pattern: capacity-0 call
+        returns the full size, then the buffer call copies it. Returns
+        ``b""`` for a live row with an empty payload or on a payload-less
+        index; raises :class:`SextantError` when ``row_id`` is not a live
+        row (deleted or out of range)."""
         self._require_open()
-        size = _core.f_fetch_payload_row(self._h, int(row_id), None, 0,
-                                         None, 0)
-        if size < 0:
-            raise SextantError(f"fetch_payload(row {row_id}) failed")
+        try:
+            rid = int(row_id)
+        except (TypeError, ValueError) as exc:
+            raise SextantError(
+                f"fetch_payload: invalid row_id {row_id!r}") from exc
+        if rid < 0:
+            raise SextantError(
+                f"fetch_payload(row {rid}) failed: negative row_id")
+        err = errbuf()
+        size = check(_core.f_fetch_payload_row(
+            self._h, rid, None, 0, err, len(err)),
+            err, f"fetch_payload(row {rid})")
         if size == 0:
+            # sextant_fetch_payload_row returns 0 both for a live row with
+            # no/empty payload and for a missing/deleted row. Probe via
+            # fetch_vector_row to distinguish them (same leaf-table lookup
+            # cost as the 2nd payload call on non-empty blobs).
+            probe = np.empty(self.dim, dtype=np.float32)
+            perr = errbuf()
+            check(_core.f_fetch_vector_row(
+                self._h, rid,
+                probe.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                perr, len(perr)), perr, f"fetch_payload(row {rid})")
             return b""
         buf = ctypes.create_string_buffer(size)
-        got = _core.f_fetch_payload_row(self._h, int(row_id), buf, size,
-                                        None, 0)
-        if got < 0:
-            raise SextantError(f"fetch_payload(row {row_id}) failed")
+        got = check(_core.f_fetch_payload_row(
+            self._h, rid, buf, size, err, len(err)),
+            err, f"fetch_payload(row {rid})")
         return buf.raw[:got]
 
     def fetch_vector(self, row_id: int) -> np.ndarray:
@@ -524,31 +635,70 @@ class SextantIndex:
 
     # -- rebuild ------------------------------------------------------------------
 
+    def _detect_has_payload(self) -> bool:
+        """Return whether this index carries payloads (exact for build/rebuild
+        handles; best-effort row-0 probe for handles opened from disk because
+        the C ABI does not expose has_payload)."""
+        if self._has_payload is not None:
+            return self._has_payload
+        if self.count == 0:
+            return False
+        return _core.f_fetch_payload_row(self._h, 0, None, 0, None, 0) > 0
+
     def rebuild(self, vectors, *, filter_cols=None, payload=None,
                 opts=None) -> None:
         """Rebuild the index from the caller-supplied FULL dataset:
         streams through the push-builder into a sibling temp path, opens
-        the new tree, then atomically swaps the handle (old file stays on
-        disk, untouched). On failure the old handle stays open. Not
+        the new tree in the same mode (read-only or writable) as the
+        current handle, then atomically swaps the handle (old file stays
+        on disk, untouched). On failure the old handle stays open. Not
         thread-safe.
 
-        The schema comes from these arguments: pass ``filter_cols`` /
-        ``payload`` again or the new index has none. The swapped handle is
-        opened read-only even if the old one was writable; reopen with
-        ``writable=True`` to keep mutating."""
+        Schema safety: omitting ``filter_cols`` (``None``) on an index
+        with filter columns, or omitting ``payload`` (``None``) on a
+        payload-bearing index, raises :class:`SextantError`. Pass
+        ``filter_cols={}`` to explicitly drop filter columns."""
         self._require_open()
         vecs = np.ascontiguousarray(np.asarray(vectors, dtype=np.float32))
         if vecs.ndim != 2 or vecs.shape[1] != self.dim:
             raise SextantError(f"rebuild vectors must be (n, {self.dim})")
+        existing_cols = self.columns
+        missing_cols = bool(existing_cols) and filter_cols is None
+        missing_payload = self._detect_has_payload() and payload is None
+        if missing_cols and missing_payload:
+            cols_str = ", ".join(sorted(existing_cols))
+            raise SextantError(
+                f"rebuild() requires filter_cols ({cols_str}) and payload "
+                f"for this index (pass filter_cols={{}} to drop filter "
+                f"columns)")
+        if missing_cols:
+            cols_str = ", ".join(sorted(existing_cols))
+            raise SextantError(
+                f"rebuild() on an index with filter columns ({cols_str}) "
+                f"requires filter_cols (pass filter_cols={{}} to drop them)")
+        if missing_payload:
+            raise SextantError(
+                "rebuild() on a payload-bearing index requires payload")
+        _validate_build_inputs(vecs.shape[0], filter_cols, payload)
         d = Path(self._path).parent
         new_dir = tempfile.mkdtemp(prefix="sextant-rebuild-", dir=d)
         new_path = str(Path(new_dir) / "index.tree")
-        _build_tree(new_path, vecs, filter_cols, payload, opts, vecs.shape[0])
-        new_idx = self.open(new_path)  # open before closing old
+        try:
+            _build_tree(new_path, vecs, filter_cols, payload, opts,
+                        vecs.shape[0])
+            new_idx = self.open(
+                new_path,
+                leaf_cache_bytes=self._leaf_cache_bytes,
+                plane_cache_bytes=self._plane_cache_bytes,
+                writable=self._writable)  # open before closing old
+        except BaseException:
+            shutil.rmtree(new_dir, ignore_errors=True)
+            raise
         self._stop_schedulers()  # they point at the old handle
         old = self._h
         self._h = new_idx._h
         self._path = new_path
+        self._has_payload = payload is not None
         new_idx._h = None  # this wrapper must not close the adopted handle
         _core.f_close_index(old)
 

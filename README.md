@@ -119,11 +119,14 @@ idx = SextantIndex.build(vectors, *, filter_cols=None, payload=None,
 | numpy `uint8` | `bool` |
 | `list` of `str` | `string` |
 | `list` of lists / tuples / sets of `str` | `set` |
-| `None` | `string`, every row filled with the type default |
+| `None` | nullable `string`, every row `NULL` |
 
-The kind of a list column is inferred from its first row. Other numpy
-dtypes raise `SextantError`. Every column must hold exactly `n` rows.
-Set columns: at most 255 elements per row, each at most 65535 bytes.
+The kind of a list column is inferred from its first non-`None` row. Other
+numpy dtypes raise `SextantError`. Every column must hold exactly `n` rows.
+A `None` entry in a `string` or `set` list marks that row `NULL` and
+declares the column nullable; combining `nullable=False` with `None` data
+or `None` rows raises `SextantError`. Set columns: at most 255 elements per
+row, each at most 65535 bytes.
 
 `BuildOptions` — every field `None` = engine default:
 
@@ -264,9 +267,9 @@ vec = idx.fetch_vector(42)       # -> np.float32 (dim,)
 ```
 
 Both are addressed by `row_id` and work on a freshly opened index with
-no prior search — there is no search-side location state. `fetch_vector`
-raises `SextantError` for an unknown or deleted row. `fetch_payload`
-returns `b""` for such ids, the same as for a row without a payload.
+no prior search — there is no search-side location state. Both raise
+`SextantError` for an unknown or deleted row. On a live row with an
+empty payload (or on a payload-less index), `fetch_payload` returns `b""`.
 
 `fetch_vector` decodes the stored codes: expect roughly `1e-2` relative
 error per the engine header, and worse on some coordinates. The tests
@@ -312,7 +315,7 @@ with SextantIndex.open("f.tree", writable=True) as rw:
   filter summaries are recomputed exactly at insert. `filter_nulls`
   maps a column name to a `uint8` mask (1 = NULL); it works for
   numeric, String and Set columns. In String/Set lists a `None` row
-  also marks NULL; a `None` inside a Set row raises `TypeError`. NULLs
+  also marks NULL; a `None` inside a Set row raises `SextantError`. NULLs
   on a non-nullable column are ignored.
 - `delete(row_ids)`: compacts codes eagerly; **filter summaries are
   stale until `vacuum()`** — filtered searches may miss or over-include
@@ -320,9 +323,10 @@ with SextantIndex.open("f.tree", writable=True) as rw:
 - `vacuum()`: repairs filter summaries only. It never refits quantizer
   state.
 
-Note that at **build** time `None` entries are written as the type
-default (empty string / empty set), never as NULL; `build` has no
-`filter_nulls` argument. NULL rows only arise from `insert`.
+At **build** time, `None` column data and `None` entries in String/Set
+lists are written as NULL (and declare the column nullable). `build` has
+no `filter_nulls` argument, so NULL rows on fixed-width numeric/bool
+columns arise only from `insert`.
 
 ### When to rebuild instead
 
@@ -345,12 +349,14 @@ idx.rebuild(full_vectors, *, filter_cols=None, payload=None, opts=None)
 tree beside the old one, opens it, then swaps the handle. On failure
 the old handle stays open; the old file is left on disk untouched.
 Afterwards `idx.path` points at the new tree. It stops any live
-scheduler on the index first. Two consequences to plan for:
+scheduler on the index first. Two rules to plan for:
 
-- The new handle is **read-only**. To keep mutating, reopen the new
-  path with `writable=True`.
-- The schema comes from the arguments: call `rebuild(vecs)` on a
-  filtered index and the new index has no filter columns.
+- The new handle keeps the open mode: a `writable=True` handle stays
+  writable after `rebuild`.
+- Omitting `filter_cols` (`None`) on a filtered index or `payload`
+  (`None`) on a payload-bearing index raises `SextantError` (the old
+  handle stays open). Pass `filter_cols={}` to explicitly drop filter
+  columns.
 
 ## Request scheduler
 
@@ -425,7 +431,9 @@ idx.threads         # same pool, as a property (get and set)
 - Mutation: single-writer, no payloads on insert, payload-bearing
   indexes reject insert, deletes leave filter summaries stale until
   `vacuum()`.
-- Build-time `None` is a default fill, not NULL.
+- Build-time `None` column data produces an all-NULL nullable `string`
+  column (and `None` rows in `string`/`set` lists are NULL); fixed-width
+  numeric/bool columns take NULLs only via `insert(filter_nulls=...)`.
 - The legacy leaf-pointer fetch (`sextant_search2` locations +
   `sextant_fetch_payload` / `sextant_fetch_vector`) is deliberately not
   bound — the engine reports those locations as always NULL. Fetch is

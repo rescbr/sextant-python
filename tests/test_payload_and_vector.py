@@ -1,7 +1,8 @@
 import numpy as np
 import pytest
 
-from sextant_python import SextantIndex, BuildOptions, SearchOptions
+from sextant_python import (SextantIndex, BuildOptions, SearchOptions,
+                            SextantError)
 from conftest import exact_opts
 
 BLOB = bytes(range(100))
@@ -55,3 +56,38 @@ def test_fetch_before_search_works(pidx):
         assert np.abs(v - X[0]).max() < 0.6
     finally:
         fresh.close()
+
+
+def test_fetch_payload_unknown_and_deleted_raises(pidx, tmp_path):
+    """fetch_payload raises SextantError on unknown/deleted/negative row_ids
+    (consistent with fetch_vector), while returning b"" for live rows with an
+    empty payload or on a payload-less index."""
+    idx, _ = pidx
+    # Live row with empty payload returns b"".
+    assert idx.fetch_payload(1) == b""
+    # Out-of-range and negative row_ids raise SextantError.
+    for bad_rid in (-1, 300, 999999):
+        with pytest.raises(SextantError):
+            idx.fetch_payload(bad_rid)
+        with pytest.raises(SextantError):
+            idx.fetch_vector(bad_rid)
+
+    # Payload-less index with deletions.
+    rng = np.random.default_rng(55)
+    X = rng.standard_normal((100, 16)).astype(np.float32)
+    path = str(tmp_path / "nopay.tree")
+    SextantIndex.build(X, path=path,
+                       opts=BuildOptions(num_threads=1, leaf_capacity=32))
+    with SextantIndex.open(path, writable=True) as rw:
+        rw.delete([5, 10])
+        rw.vacuum()
+        assert rw.count == 98
+        # Live rows (including row 99 >= count) return b"".
+        assert rw.fetch_payload(0) == b""
+        assert rw.fetch_payload(99) == b""
+        # Deleted, out-of-range, and negative row_ids raise SextantError.
+        for bad_rid in (-1, 5, 10, 100, 999999):
+            with pytest.raises(SextantError):
+                rw.fetch_payload(bad_rid)
+            with pytest.raises(SextantError):
+                rw.fetch_vector(bad_rid)
