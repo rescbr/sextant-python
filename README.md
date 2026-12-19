@@ -11,8 +11,9 @@ Contract, up front:
   mutation rules, recall ceilings) is the engine's behavior, reached
   through the C ABI. Engine reference: the manual in
   `../sextant-engine/docs/manual/` (`03-c-api.md`, `06-mutation.md`).
-- Lifecycle: **build → search → drop**, plus **live mutation**
-  (insert / delete / vacuum) on a handle opened with `writable=True`.
+- Lifecycle: **build → mutate → search**: live insert / delete / vacuum
+  (on a handle opened with `writable=True`) between searches, then drop
+  when done.
 - All failures raise `SextantError` (engine errors, bad arguments,
   library load failures). Nothing raises from the engine as a C++
   exception.
