@@ -16,8 +16,17 @@ from .errors import SextantError
 
 __all__ = ["lib", "SextantBuildOpts", "SextantSearchOpts", "SextantPredicate",
            "SextantFilterColDef", "SextantStrValues", "SextantSetValues",
+           "SextantSchedulerConfig", "SextantSchedulerStats",
            "default_build_opts", "default_search_opts", "ERR_BUF",
            "check", "errbuf"]
+
+# Bound engine functions (see sextant_c.h): default_*_opts, open/close,
+# index_*, build_begin/push/push_validity/finish/abort, insert/delete/
+# vacuum, search/_filtered/search2/search_batch, fetch_payload_row/
+# fetch_vector_row, scan_pool_*, scheduler_create/submit/stats/stop.
+# Deliberately NOT bound: the legacy leaf_ptr-form sextant_fetch_payload /
+# sextant_fetch_vector and the one-shot file builders sextant_build_fbin /
+# sextant_build_mem (the push-builder covers them).
 
 # ---------------------------------------------------------------------------
 # Structures (field order == header order; ABI tail-append safe: old libs
@@ -102,6 +111,32 @@ class SextantSetValues(ctypes.Structure):
         ("offsets", ctypes.POINTER(ctypes.c_uint32)),
         ("elem_data", ctypes.POINTER(ctypes.c_char_p)),
         ("elem_lengths", ctypes.POINTER(ctypes.c_uint32)),
+    ]
+
+
+class SextantSchedulerConfig(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.POINTER(SextantSearchOpts)),  # NULL = defaults
+        ("window_max_us", ctypes.c_uint64),      # 0 = 100 ms
+        ("idle_close_us", ctypes.c_uint64),       # 0 = 200 us
+        ("max_window_queries", ctypes.c_uint32),  # 0 = 4096
+        ("result_cache_entries", ctypes.c_uint32),  # 0 = off
+        ("search_threads", ctypes.c_uint32),      # 0 = 1
+        ("max_inflight_windows", ctypes.c_uint32),  # 0 = default 2
+    ]
+
+
+class SextantSchedulerStats(ctypes.Structure):
+    """Delta snapshot; the engine resets its counters on every read."""
+    _fields_ = [
+        ("windows", ctypes.c_uint64),
+        ("queries", ctypes.c_uint64),
+        ("cache_hits", ctypes.c_uint64),
+        ("sweep_ns", ctypes.c_uint64),
+        ("peak_inflight", ctypes.c_uint32),
+        # tail-appended
+        ("delay_p50_ns", ctypes.c_uint64),
+        ("delay_p99_ns", ctypes.c_uint64),
     ]
 
 
@@ -190,11 +225,6 @@ _p = ctypes.POINTER
 B = SextantBuildOpts
 S = SextantSearchOpts
 
-f_build_fbin = _fn("sextant_build_fbin", ctypes.c_int,
-                   [_c, _c, _p(B), _c, ctypes.c_size_t])
-f_build_mem = _fn("sextant_build_mem", ctypes.c_int,
-                  [_p(ctypes.c_float), ctypes.c_uint32, ctypes.c_uint32,
-                   _c, _p(B), _c, ctypes.c_size_t])
 f_default_build_opts = _fn("sextant_default_build_opts", B, [])
 f_default_search_opts = _fn("sextant_default_search_opts", S, [])
 
@@ -223,7 +253,6 @@ f_vacuum = _fn("sextant_vacuum", ctypes.c_int,
 f_index_dim = _fn("sextant_index_dim", ctypes.c_uint32, [_void_p])
 f_index_uuid = _fn("sextant_index_uuid", ctypes.c_int32,
                    [_void_p, _c, ctypes.c_size_t])
-f_index_live_count = _fn("sextant_index_live_count", ctypes.c_uint64, [_void_p])
 f_index_count = _fn("sextant_index_count", ctypes.c_uint64, [_void_p])
 f_index_code_size = _fn("sextant_index_code_size", ctypes.c_uint32, [_void_p])
 f_index_metric = _fn("sextant_index_metric", ctypes.c_int, [_void_p])
@@ -260,6 +289,20 @@ f_fetch_payload_row = _fn("sextant_fetch_payload_row", ctypes.c_int64,
 f_fetch_vector_row = _fn("sextant_fetch_vector_row", ctypes.c_int,
                          [_void_p, ctypes.c_uint64, _p(ctypes.c_float),
                           _c, ctypes.c_size_t])
+
+f_scheduler_create = _fn("sextant_scheduler_create", _void_p,
+                           [_void_p, _p(SextantSchedulerConfig), _c,
+                            ctypes.c_size_t])
+f_scheduler_submit = _fn("sextant_scheduler_submit", ctypes.c_int32,
+                         [_void_p, _p(ctypes.c_float), ctypes.c_uint32,
+                          _p(SextantPredicate), ctypes.c_uint32,
+                          ctypes.c_uint64, ctypes.c_float,
+                          _p(ctypes.c_uint64), _p(ctypes.c_float),
+                          ctypes.c_uint32, _c, ctypes.c_size_t])
+f_scheduler_stats = _fn("sextant_scheduler_stats", ctypes.c_int,
+                       [_void_p, _p(SextantSchedulerStats)])
+# stop() FREES the handle: dead afterwards.
+f_scheduler_stop = _fn("sextant_scheduler_stop", None, [_void_p])
 
 f_scan_pool_set_threads = _fn("sextant_scan_pool_set_threads",
                               ctypes.c_uint32, [ctypes.c_uint32])

@@ -1,8 +1,9 @@
-"""Public surface: SextantIndex (build/open/search/rebuild/fetch)."""
+"""Public surface: SextantIndex (build/open/search/rebuild/fetch/scheduler)."""
 from __future__ import annotations
 
 import ctypes
 import os
+import weakref
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -239,21 +240,27 @@ def _build_tree(out_path: str, vectors: np.ndarray,
 # ---------------------------------------------------------------------------
 
 class SextantIndex:
-    """faiss-like handle over a built Sextant tree (read-only mmap).
+    """faiss-like handle over a built Sextant tree (direct I/O; never
+    mmapped).
 
     Thread-safety: ``search``/``fetch_*`` are safe to call concurrently from
     multiple threads on an open handle (search is const on the engine side).
     ``build``/``rebuild``/``close`` are NOT thread-safe — synchronize them
     yourself.
 
-    v1 contract: no incremental adds or deletes. To add or remove data,
-    ``rebuild()`` from the full dataset (streaming push-builder, bounded
-    RAM; ~30 s for 2.9M x 768 on the reference box).
+    Mutation (``insert``/``delete``/``vacuum``) needs ``open(...,
+    writable=True)`` and is single-writer: one mutation at a time, and no
+    search or other mutation on the handle until the call returns. For
+    bulk changes, ``rebuild()`` from the full dataset (streaming
+    push-builder, bounded RAM; ~30 s for 2.9M x 768 on the reference box).
     """
 
     def __init__(self, handle, path: str):
         self._h = handle
         self._path = path
+        # Live schedulers (weakrefs): the index must outlive them, so
+        # close()/rebuild() stop them before dropping the engine handle.
+        self._schedulers: List["weakref.ref"] = []
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -400,6 +407,7 @@ class SextantIndex:
 
     def close(self) -> None:
         if getattr(self, "_h", None):
+            self._stop_schedulers()
             _core.f_close_index(self._h)
             self._h = None
 
@@ -518,11 +526,16 @@ class SextantIndex:
 
     def rebuild(self, vectors, *, filter_cols=None, payload=None,
                 opts=None) -> None:
-        """Rebuild the index from the caller-supplied FULL dataset (no
-        incremental adds in v1): streams through the push-builder into a
-        sibling temp path, opens the new tree, then atomically swaps the
-        handle (old file stays on disk, untouched). On failure the old
-        handle stays open. Not thread-safe."""
+        """Rebuild the index from the caller-supplied FULL dataset:
+        streams through the push-builder into a sibling temp path, opens
+        the new tree, then atomically swaps the handle (old file stays on
+        disk, untouched). On failure the old handle stays open. Not
+        thread-safe.
+
+        The schema comes from these arguments: pass ``filter_cols`` /
+        ``payload`` again or the new index has none. The swapped handle is
+        opened read-only even if the old one was writable; reopen with
+        ``writable=True`` to keep mutating."""
         self._require_open()
         vecs = np.ascontiguousarray(np.asarray(vectors, dtype=np.float32))
         if vecs.ndim != 2 or vecs.shape[1] != self.dim:
@@ -532,11 +545,52 @@ class SextantIndex:
         new_path = str(Path(new_dir) / "index.tree")
         _build_tree(new_path, vecs, filter_cols, payload, opts, vecs.shape[0])
         new_idx = self.open(new_path)  # open before closing old
+        self._stop_schedulers()  # they point at the old handle
         old = self._h
         self._h = new_idx._h
         self._path = new_path
         new_idx._h = None  # this wrapper must not close the adopted handle
         _core.f_close_index(old)
+
+    # -- scheduler ---------------------------------------------------------------
+
+    def scheduler(self, *, opts: Optional[SearchOptions] = None,
+                  window_max_us: int = 0, idle_close_us: int = 0,
+                  max_window_queries: int = 0, result_cache_entries: int = 0,
+                  search_threads: int = 0, max_inflight_windows: int = 0
+                  ) -> "Scheduler":
+        """Create a request scheduler on this index (sweeper starts
+        immediately). Use as a context manager, or call ``stop()``.
+
+        opts: base SearchOptions inherited by every submit (do not set
+        k). window_max_us (0 = 100 ms): deadline bound for queueing;
+        idle_close_us (0 = 200 us): close a window after this lull;
+        max_window_queries (0 = 4096): size close; result_cache_entries
+        (0 = off): exact-repeat result cache; search_threads (0 = 1):
+        threads per window sweep; max_inflight_windows (0 = default 2).
+
+        The index must outlive the scheduler (close()/rebuild() stop
+        live schedulers first); stop() frees it."""
+        from .scheduler import Scheduler  # avoid an import cycle
+        return Scheduler(self, opts, window_max_us=window_max_us,
+                         idle_close_us=idle_close_us,
+                         max_window_queries=max_window_queries,
+                         result_cache_entries=result_cache_entries,
+                         search_threads=search_threads,
+                         max_inflight_windows=max_inflight_windows)
+
+    def _register_scheduler(self, sched) -> None:
+        self._schedulers.append(weakref.ref(sched))
+
+    def _unregister_scheduler(self, sched) -> None:
+        self._schedulers = [r for r in self._schedulers if r() is not sched]
+
+    def _stop_schedulers(self) -> None:
+        for r in list(self._schedulers):
+            s = r()
+            if s is not None:
+                s.stop()
+        self._schedulers = []
 
     # -- properties -------------------------------------------------------------
 
